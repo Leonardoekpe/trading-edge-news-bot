@@ -1,0 +1,226 @@
+.github/workflows/news-bot.yml
+
+name: Trading Edge Academy Hourly News
+
+on:
+  schedule:
+    - cron: "5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trading-edge-news
+  cancel-in-progress: false
+
+jobs:
+  publish-news:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get repository files
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore news history
+        uses: actions/cache/restore@v4
+        with:
+          path: .news_state.json
+          key: news-state-${{ github.run_id }}
+          restore-keys: |
+            news-state-
+
+      - name: Install feed reader
+        run: pip install feedparser
+
+      - name: Collect and publish news
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: |
+          python - <<'PY'
+          import os, re, json, time, calendar, html, hashlib
+          import urllib.request, urllib.parse
+          import feedparser
+          from datetime import datetime, timezone, timedelta
+
+          TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+          CHAT_ID = os.environ["TELEGRAM_CHANNEL_ID"]
+          STATE_FILE = ".news_state.json"
+
+          FEEDS = [
+              ("FOREX", "InvestingLive / ForexLive",
+               "https://www.forexlive.com/feed/news"),
+              ("CRYPTO", "CoinDesk",
+               "https://www.coindesk.com/arc/outboundfeeds/rss/?outputType=xml"),
+              ("CRYPTO", "Cointelegraph",
+               "https://cointelegraph.com/rss"),
+              ("CRYPTO", "The Block",
+               "https://www.theblock.co/rss.xml"),
+          ]
+
+          now = datetime.now(timezone.utc)
+          cutoff = now - timedelta(hours=2)
+
+          try:
+              with open(STATE_FILE, "r") as f:
+                  seen = set(json.load(f).get("seen", []))
+          except Exception:
+              seen = set()
+
+          def clean(value):
+              value = re.sub(r"<[^>]+>", " ", value or "")
+              return re.sub(r"\s+", " ", html.unescape(value)).strip()
+
+          def impact(category, text):
+              t = text.lower()
+              if any(x in t for x in [
+                  "federal reserve", "fed rate", "interest rate",
+                  "inflation", "cpi", "jobs report", "payroll",
+                  "central bank", "ecb", "bank of japan",
+                  "bank of england", "bond yield"
+              ]):
+                  return ("Potential FX impact: Could affect interest-rate "
+                          "expectations, bond yields and major currency pairs.")
+              if any(x in t for x in [
+                  "etf", "sec ", "regulation", "regulator", "hack",
+                  "exploit", "bitcoin", "ethereum", "stablecoin",
+                  "crypto exchange", "cryptocurrency"
+              ]):
+                  return ("Potential crypto impact: May influence digital-asset "
+                          "sentiment, liquidity or regulatory expectations.")
+              if any(x in t for x in [
+                  "stock market", "wall street", "nasdaq", "s&p 500",
+                  "shares", "equities", "nvidia"
+              ]):
+                  return ("Potential cross-market impact: A major shift in "
+                          "risk sentiment may spill over into currencies "
+                          "and crypto.")
+              return ("Market watch: Follow confirmation and price action "
+                      "before drawing a trading conclusion.")
+
+          articles = []
+
+          for category, source, url in FEEDS:
+              try:
+                  request = urllib.request.Request(
+                      url, headers={"User-Agent": "TradingEdgeAcademyNewsBot/1.0"}
+                  )
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      parsed = feedparser.parse(response.read())
+
+                  for item in parsed.entries:
+                      title = clean(item.get("title"))
+                      link = item.get("link", "")
+                      summary = clean(item.get("summary", ""))
+                      published = item.get("published_parsed")
+
+                      if not title or not link or not published:
+                          continue
+
+                      timestamp = calendar.timegm(published)
+                      published_at = datetime.fromtimestamp(
+                          timestamp, timezone.utc
+                      )
+
+                      if published_at < cutoff:
+                          continue
+
+                      key = hashlib.sha256(link.encode()).hexdigest()
+                      if key in seen:
+                          continue
+
+                      articles.append({
+                          "category": category,
+                          "source": source,
+                          "title": title,
+                          "summary": summary[:350],
+                          "link": link,
+                          "time": timestamp,
+                          "key": key
+                      })
+              except Exception as error:
+                  print(f"Feed problem ({source}): {error}")
+
+          articles.sort(key=lambda x: x["time"], reverse=True)
+          articles = articles[:8]
+
+          if not articles:
+              print("No new articles found. No Telegram message sent.")
+              raise SystemExit(0)
+
+          lines = [
+              "📊 TRADING EDGE ACADEMY",
+              "HOURLY MARKET NEWS",
+              now.strftime("%d %b %Y | %H:%M UTC"),
+              "",
+              "Forex and cryptocurrency developments",
+              "━━━━━━━━━━━━━━━━━━"
+          ]
+
+          for article in articles:
+              published = datetime.fromtimestamp(
+                  article["time"], timezone.utc
+              ).strftime("%H:%M UTC")
+
+              lines.extend([
+                  "",
+                  "🌍 " + article["category"],
+                  "📰 " + article["title"],
+                  "🕒 " + published + " | " + article["source"]
+              ])
+
+              if article["summary"]:
+                  lines.append("Summary: " + article["summary"])
+
+              lines.extend([
+                  "Market watch: " + impact(
+                      article["category"],
+                      article["title"] + " " + article["summary"]
+                  ),
+                  "🔗 " + article["link"]
+              ])
+
+          lines.extend([
+              "",
+              "━━━━━━━━━━━━━━━━━━",
+              "Educational market news only. Not a trade signal."
+          ])
+
+          message = "\n".join(lines)
+
+          if len(message) > 3900:
+              message = message[:3850] + "\n\nMessage shortened."
+
+          api_url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+          payload = urllib.parse.urlencode({
+              "chat_id": CHAT_ID,
+              "text": message,
+              "disable_web_page_preview": "true"
+          }).encode()
+
+          request = urllib.request.Request(api_url, data=payload)
+          with urllib.request.urlopen(request, timeout=30) as response:
+              result = json.loads(response.read().decode())
+
+          if not result.get("ok"):
+              raise RuntimeError("Telegram rejected the message")
+
+          seen.update(article["key"] for article in articles)
+
+          with open(STATE_FILE, "w") as f:
+              json.dump({"seen": list(seen)[-500:]}, f)
+
+          print(f"Successfully published {len(articles)} news stories.")
+          PY
+
+      - name: Save news history
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: .news_state.json
+          key: news-state-${{ github.run_id }}
