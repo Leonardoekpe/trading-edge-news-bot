@@ -320,12 +320,12 @@ jobs:
           ]
 
           
-if fresh_news:
-    for category, title, link in fresh_news[:6]:
-        lines.append(f"📰 {category}: {title}")
-        lines.append("")
-else:
-    lines.append("No new headlines since the last update.")
+          if fresh_news:
+              for category, title, link in fresh_news[:6]:
+                  lines.append(f"📰 {category}: {title}")
+                  lines.append("")
+          else:
+              lines.append("No new headlines since the last update.")
 
 
           lines += [
