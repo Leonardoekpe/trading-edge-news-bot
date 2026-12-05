@@ -1,5 +1,5 @@
 
-name: Trading Edge Academy Hourly News
+name: Trading Edge Academy Market Briefing
 
 'on':
   schedule:
@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v5
 
       - name: Set up Python
@@ -22,274 +22,362 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: pip install feedparser
-
-      - name: Restore previously posted news
+      - name: Restore duplicate history
         uses: actions/cache/restore@v4
         with:
           path: .news_state.json
-          key: news-state-${{ runner.os }}-${{ github.run_id }}
+          key: market-state-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
-            news-state-${{ runner.os }}-
+            market-state-${{ runner.os }}-
 
-      - name: Collect and publish news
+      - name: Build and send market briefing
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: |
           python - <<'PY'
-          import os, json, re, html, hashlib
-          import urllib.request, urllib.parse
+          import os, json, urllib.request, urllib.parse
+          import xml.etree.ElementTree as ET
           from datetime import datetime, timezone, timedelta
-          import feedparser
 
-          token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-          chat_id = os.environ["TELEGRAM_CHANNEL_ID"].strip()
+          TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+          CHAT = os.environ["TELEGRAM_CHANNEL_ID"].strip()
+          HEADERS = {"User-Agent": "Mozilla/5.0 TradingEdgeAcademy/1.0"}
+          NOW = datetime.now(timezone.utc)
 
-          if not token or not chat_id:
-              raise RuntimeError("Telegram secrets are missing.")
+          def get(url):
+              req = urllib.request.Request(url, headers=HEADERS)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return r.read()
 
-          state_file = ".news_state.json"
+          def yahoo(symbol):
+              url = (
+                  "https://query1.finance.yahoo.com/v8/finance/chart/"
+                  + urllib.parse.quote(symbol, safe="")
+                  + "?range=5d&interval=1d"
+              )
+              data = json.loads(get(url))
+              result = data["chart"]["result"][0]
+              closes = [
+                  x for x in result["indicators"]["quote"][0]["close"]
+                  if x is not None
+              ]
+              if not closes:
+                  raise ValueError("No price data")
+              price = closes[-1]
+              previous = closes[-2] if len(closes) > 1 else price
+              change = ((price / previous) - 1) * 100 if previous else 0
+              return price, change
 
-          feeds = [
-              ("FOREX", "ForexLive",
-               "https://www.forexlive.com/feed/news"),
+          def fmt_price(value):
+              if value >= 1000:
+                  return f"{value:,.2f}"
+              if value >= 10:
+                  return f"{value:,.4f}"
+              return f"{value:.5f}"
 
-              ("FOREX", "Google News - Forex",
-               "https://news.google.com/rss/search?q=forex+OR+currencies+OR+foreign+exchange&hl=en-US&gl=US&ceid=US:en"),
+          # 1. Major currency pairs
+          pairs = {
+              "EUR/USD": "EURUSD=X",
+              "GBP/USD": "GBPUSD=X",
+              "USD/JPY": "JPY=X",
+              "USD/CHF": "CHF=X",
+              "USD/CAD": "CAD=X",
+              "AUD/USD": "AUDUSD=X",
+              "NZD/USD": "NZDUSD=X"
+          }
 
-              ("FOREX", "Google News - Central Banks",
-               "https://news.google.com/rss/search?q=Federal+Reserve+OR+ECB+OR+Bank+of+England+OR+Bank+of+Japan+OR+interest+rates+OR+inflation&hl=en-US&gl=US&ceid=US:en"),
+          prices = {}
+          pair_changes = {}
 
-              ("CRYPTO", "CoinDesk",
-               "https://www.coindesk.com/arc/outboundfeeds/rss/?outputType=xml"),
+          for name, symbol in pairs.items():
+              try:
+                  price, change = yahoo(symbol)
+                  prices[name] = (price, change)
+                  pair_changes[name] = change
+              except Exception as e:
+                  print("Pair unavailable:", name, str(e))
 
-              ("CRYPTO", "Cointelegraph",
-               "https://cointelegraph.com/rss"),
+          # 2. Simple USD-relative currency strength meter
+          # This compares each currency with USD, not a full
+          # 28-pair trade-weighted strength index.
+          strength = {
+              "USD": 0.0, "EUR": 0.0, "GBP": 0.0,
+              "JPY": 0.0, "CHF": 0.0, "CAD": 0.0,
+              "AUD": 0.0, "NZD": 0.0
+          }
 
-              ("CRYPTO", "The Block",
-               "https://www.theblock.co/rss.xml"),
+          # Direct USD quote pairs: a rising pair means
+          # the first currency is gaining against the second.
+          direct = {
+              "EUR/USD": ("EUR", "USD"),
+              "GBP/USD": ("GBP", "USD"),
+              "AUD/USD": ("AUD", "USD"),
+              "NZD/USD": ("NZD", "USD")
+          }
 
-              ("CRYPTO", "Decrypt",
-               "https://decrypt.co/feed"),
+          # Inverted USD quote pairs: a rising pair means
+          # USD is gaining against the quoted currency.
+          inverse = {
+              "USD/JPY": "JPY",
+              "USD/CHF": "CHF",
+              "USD/CAD": "CAD"
+          }
 
-              ("MARKETS", "Reuters Markets via Google News",
-               "https://news.google.com/rss/search?q=when:1d+site:reuters.com/markets&hl=en-US&gl=US&ceid=US:en"),
+          for pair, (base, quote) in direct.items():
+              if pair in pair_changes:
+                  move = pair_changes[pair]
+                  strength[base] += move
+                  strength[quote] -= move
 
-              ("MARKETS", "Google News - Global Markets",
-               "https://news.google.com/rss/search?q=stock+markets+OR+bond+markets+OR+global+markets+OR+Wall+Street&hl=en-US&gl=US&ceid=US:en"),
-          ]
+          for pair, currency in inverse.items():
+              if pair in pair_changes:
+                  move = pair_changes[pair]
+                  strength["USD"] += move
+                  strength[currency] -= move
 
-          now = datetime.now(timezone.utc)
-          cutoff = now - timedelta(hours=3)
+          strength_values = {
+              c: v / max(1, sum(
+                  1 for p in pair_changes
+                  if c in p.replace("/", "").split()
+              ))
+              for c, v in strength.items()
+          }
+
+          # Use a consistent seven-pair USD comparison score.
+          strength_values = {
+              "USD": -sum(pair_changes.values()) / max(1, len(pair_changes)),
+              "EUR": pair_changes.get("EUR/USD", 0),
+              "GBP": pair_changes.get("GBP/USD", 0),
+              "JPY": -pair_changes.get("USD/JPY", 0),
+              "CHF": -pair_changes.get("USD/CHF", 0),
+              "CAD": -pair_changes.get("USD/CAD", 0),
+              "AUD": pair_changes.get("AUD/USD", 0),
+              "NZD": pair_changes.get("NZD/USD", 0)
+          }
+
+          # 3. Bitcoin and Gold
+          special = {}
+          for name, symbol in [
+              ("BTC/USD", "BTC-USD"),
+              ("XAU/USD", "XAUUSD=X")
+          ]:
+              try:
+                  special[name] = yahoo(symbol)
+              except Exception as e:
+                  print("Asset unavailable:", name, str(e))
+
+          # 4. Forex Factory calendar
+          calendar = []
+          calendar_error = None
 
           try:
-              with open(state_file, "r") as f:
+              xml_data = get(
+                  "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
+              )
+              root = ET.fromstring(xml_data)
+
+              for event in root.findall(".//event"):
+                  title = event.findtext("title", "").strip()
+                  country = event.findtext("country", "").strip()
+                  date = event.findtext("date", "").strip()
+                  time = event.findtext("time", "").strip()
+                  impact = event.findtext("impact", "").strip()
+                  forecast = event.findtext("forecast", "").strip()
+                  previous = event.findtext("previous", "").strip()
+
+                  if not title or not country:
+                      continue
+
+                  if impact.lower() not in ["high", "holiday"]:
+                      continue
+
+                  calendar.append({
+                      "title": title,
+                      "country": country,
+                      "date": date,
+                      "time": time,
+                      "impact": impact,
+                      "forecast": forecast,
+                      "previous": previous
+                  })
+
+          except Exception as e:
+              calendar_error = str(e)
+              print("Calendar error:", calendar_error)
+
+          # 5. Short fundamental headlines
+          news = []
+          news_feeds = [
+              ("Forex", "https://news.google.com/rss/search?q=forex+currencies+central+bank+inflation&hl=en-US&gl=US&ceid=US:en"),
+              ("Crypto", "https://news.google.com/rss/search?q=Bitcoin+cryptocurrency+market&hl=en-US&gl=US&ceid=US:en")
+          ]
+
+          for category, url in news_feeds:
+              try:
+                  root = ET.fromstring(get(url))
+                  for item in root.findall(".//item")[:3]:
+                      title = item.findtext("title", "").strip()
+                      link = item.findtext("link", "").strip()
+                      if title and link:
+                          news.append((category, title, link))
+              except Exception as e:
+                  print("News feed error:", category, str(e))
+
+          # 6. Previously posted news links
+          state_file = ".news_state.json"
+          try:
+              with open(state_file) as f:
                   seen = set(json.load(f))
           except Exception:
               seen = set()
 
-          def clean(value):
-              value = re.sub(r"<[^>]*>", " ", value or "")
-              return re.sub(r"\s+", " ", html.unescape(value)).strip()
+          fresh_news = []
+          for category, title, link in news:
+              if link not in seen:
+                  fresh_news.append((category, title, link))
 
-          def impact(category, text):
-              text = text.lower()
-
-              if any(x in text for x in [
-                  "interest rate", "federal reserve", "fed ",
-                  "inflation", "cpi", "payroll", "nfp",
-                  "ecb", "boj", "boe", "central bank",
-                  "unemployment", "gdp"
-              ]):
-                  return "Market impact: Could influence interest-rate expectations, currency strength and volatility."
-
-              if category == "CRYPTO":
-                  return "Market impact: Could influence crypto sentiment, liquidity and digital-asset volatility."
-
-              if category == "MARKETS":
-                  return "Market impact: Watch global risk sentiment, bond yields and potential effects on currencies and crypto."
-
-              return "Market impact: Monitor affected currency pairs and upcoming economic data."
-
-          articles = []
-          feed_errors = []
-
-          for category, source, url in feeds:
-              try:
-                  request = urllib.request.Request(
-                      url,
-                      headers={"User-Agent": "TradingEdgeAcademyNews/2.0"}
-                  )
-
-                  with urllib.request.urlopen(request, timeout=25) as response:
-                      feed = feedparser.parse(response.read())
-
-                  if not feed.entries:
-                      feed_errors.append(source + ": no entries returned")
-                      continue
-
-                  for item in feed.entries:
-                      title = clean(item.get("title"))
-                      link = item.get("link", "").strip()
-                      summary = clean(
-                          item.get("summary") or item.get("description") or ""
-                      )
-
-                      published = (
-                          item.get("published_parsed")
-                          or item.get("updated_parsed")
-                      )
-
-                      if not title or not link or not published:
-                          continue
-
-                      timestamp = datetime(
-                          *published[:6], tzinfo=timezone.utc
-                      )
-
-                      if timestamp < cutoff:
-                          continue
-
-                      key = hashlib.sha256(
-                          link.split("?")[0].encode()
-                      ).hexdigest()
-
-                      if key in seen:
-                          continue
-
-                      articles.append({
-                          "category": category,
-                          "source": source,
-                          "title": title,
-                          "summary": summary[:250],
-                          "link": link,
-                          "time": timestamp,
-                          "key": key
-                      })
-
-              except Exception as error:
-                  feed_errors.append(f"{source}: {error}")
-                  print(f"FEED ERROR: {source}: {error}")
-
-          articles.sort(key=lambda a: a["time"], reverse=True)
-
-          # Keep up to 8 new stories per category.
-          selected = []
-          counts = {"FOREX": 0, "CRYPTO": 0, "MARKETS": 0}
-
-          for article in articles:
-              category = article["category"]
-
-              if counts[category] < 8:
-                  selected.append(article)
-                  counts[category] += 1
-
-          if not selected:
-              print("No new headlines found in the last 3 hours.")
-              print("Feed errors:", feed_errors)
-              raise SystemExit(0)
-
+          # 7. Build beginner-friendly message
           lines = [
               "📊 TRADING EDGE ACADEMY",
-              "HOURLY MARKET NEWS",
-              now.strftime("%d %B %Y | %H:%M UTC"),
-              "━━━━━━━━━━━━━━━━━━"
+              "HOURLY MARKET BRIEFING",
+              NOW.strftime("%d %B %Y | %H:%M UTC"),
+              "━━━━━━━━━━━━━━━━━━",
+              "",
+              "💱 CURRENCY PAIR PRICES"
           ]
 
-          for category in ["FOREX", "CRYPTO", "MARKETS"]:
-              category_articles = [
-                  a for a in selected if a["category"] == category
-              ]
+          if prices:
+              for name, (price, change) in prices.items():
+                  arrow = "🟢" if change > 0 else "🔴" if change < 0 else "⚪"
+                  lines.append(
+                      f"{arrow} {name}: {fmt_price(price)} ({change:+.2f}%)"
+                  )
+          else:
+              lines.append("Price data temporarily unavailable.")
 
-              if not category_articles:
-                  continue
+          lines += ["", "💪 CURRENCY STRENGTH METER"]
 
-              if category == "FOREX":
-                  heading = "💱 FOREX NEWS"
-              elif category == "CRYPTO":
-                  heading = "₿ CRYPTO NEWS"
-              else:
-                  heading = "📈 GLOBAL MARKETS"
+          ranking = sorted(
+              strength_values.items(),
+              key=lambda x: x[1],
+              reverse=True
+          )
 
-              lines.extend(["", heading, "━━━━━━━━━━━━━━━━━━"])
+          for i, (currency, score) in enumerate(ranking, 1):
+              lines.append(f"{i}. {currency}: {score:+.2f}%")
 
-              for article in category_articles:
-                  lines.extend([
-                      "",
-                      "📰 " + article["title"],
-                      "🕒 " + article["time"].strftime("%H:%M UTC"),
-                      "Source: " + article["source"]
-                  ])
-
-                  if article["summary"]:
-                      lines.append("Summary: " + article["summary"])
-
-                  lines.extend([
-                      impact(
-                          category,
-                          article["title"] + " " + article["summary"]
-                      ),
-                      "🔗 " + article["link"]
-                  ])
-
-          lines.extend([
+          lines += [
               "",
+              "Explanation: This is a simple USD-relative comparison,",
+              "not a complete measure of overall currency strength.",
+              "",
+              "₿ CRYPTO & GOLD"
+          ]
+
+          if special:
+              for name, (price, change) in special.items():
+                  arrow = "🟢" if change > 0 else "🔴" if change < 0 else "⚪"
+                  lines.append(
+                      f"{arrow} {name}: ${fmt_price(price)} ({change:+.2f}%)"
+                  )
+          else:
+              lines.append("BTC and Gold prices temporarily unavailable.")
+
+          lines += ["", "📅 FOREX FACTORY — HIGH IMPACT NEWS"]
+
+          if calendar:
+              for event in calendar[:10]:
+                  lines.append(
+                      f"🔴 {event['country']} — {event['title']}"
+                  )
+                  lines.append(
+                      f"Time shown by calendar: {event['date']} {event['time']}"
+                  )
+                  if event["forecast"]:
+                      lines.append("Forecast: " + event["forecast"])
+                  if event["previous"]:
+                      lines.append("Previous: " + event["previous"])
+                  lines.append("Impact: " + event["impact"])
+                  lines.append("")
+          elif calendar_error:
+              lines.append("Calendar temporarily unavailable.")
+          else:
+              lines.append("No high-impact events returned by the calendar.")
+
+          lines += [
+              "🏦 BANK HOLIDAYS",
+              "Check Forex Factory for holiday notices in the calendar above.",
+              "",
+              "📚 FUNDAMENTAL, TECHNICAL & SENTIMENTAL NOTES",
+              "Fundamental: Economic news can change currency demand.",
+              "Technical: Bullish means rising; bearish means falling;",
+              "sideways means price is moving within a range.",
+              "Sentiment: Risk-on means traders favour riskier assets;",
+              "risk-off means traders prefer safer assets.",
+              "",
+              "📰 MARKET HEADLINES"
+          ]
+
+          if fresh_news:
+              for category, title, link in fresh_news[:6]:
+                  lines.append(f"{category}: {title}")
+                  lines.append(link)
+                  lines.append("")
+          else:
+              lines.append("No new headlines since the last update.")
+
+          lines += [
               "━━━━━━━━━━━━━━━━━━",
-              "Trading Edge Academy",
-              "Educational market news only. Not a trade signal."
-          ])
+              "Educational briefing for beginner students.",
+              "Not a trade signal. Verify prices and event times before trading."
+          ]
 
-          # Split long updates into Telegram-safe messages.
-          messages = []
-          current = ""
+          message = "\n".join(lines)
 
-          for line in lines:
-              candidate = current + ("\n" if current else "") + line
+          # Telegram message size protection
+          chunks = []
+          while len(message) > 3900:
+              cut = message.rfind("\n", 0, 3800)
+              if cut < 1:
+                  cut = 3800
+              chunks.append(message[:cut])
+              message = message[cut:].lstrip()
 
-              if len(candidate) > 3800:
-                  if current:
-                      messages.append(current)
-                  current = line
-              else:
-                  current = candidate
+          chunks.append(message)
 
-          if current:
-              messages.append(current)
+          # 8. Send to Telegram
+          api = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
-          api = f"https://api.telegram.org/bot{token}/sendMessage"
-
-          for message in messages:
+          for chunk in chunks:
               payload = urllib.parse.urlencode({
-                  "chat_id": chat_id,
-                  "text": message,
+                  "chat_id": CHAT,
+                  "text": chunk,
                   "disable_web_page_preview": "true"
               }).encode()
 
-              request = urllib.request.Request(api, data=payload)
-
-              with urllib.request.urlopen(request, timeout=30) as response:
+              req = urllib.request.Request(api, data=payload)
+              with urllib.request.urlopen(req, timeout=30) as response:
                   result = json.loads(response.read().decode())
 
               if not result.get("ok"):
-                  raise RuntimeError("Telegram message delivery failed")
+                  raise RuntimeError("Telegram delivery failed")
 
-          seen.update(article["key"] for article in selected)
+          seen.update(link for _, _, link in fresh_news)
 
           with open(state_file, "w") as f:
-              json.dump(list(seen)[-3000:], f)
+              json.dump(list(seen)[-2000:], f)
 
-          print(f"Published {len(selected)} new headlines.")
-          print(f"Forex: {counts['FOREX']}")
-          print(f"Crypto: {counts['CRYPTO']}")
-          print(f"Markets: {counts['MARKETS']}")
-          print("Telegram delivery successful.")
+          print("Briefing sent successfully.")
+          print("Currency pairs:", len(prices))
+          print("Calendar events:", len(calendar))
+          print("New headlines:", len(fresh_news))
+          print("Crypto and gold:", len(special))
           PY
 
-      - name: Save previously posted news
+      - name: Save duplicate history
         if: success()
         uses: actions/cache/save@v4
         with:
           path: .news_state.json
-          key: news-state-${{ runner.os }}-${{ github.run_id }}
+          key: market-state-${{ runner.os }}-${{ github.run_id }}
