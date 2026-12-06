@@ -1,19 +1,21 @@
 
-name: Trading Edge Academy Market Intelligence
+name: Trading Edge Academy News Bot
 
 on:
   schedule:
-    - cron: "5 * * * *"
-    - cron: "0 5 * * *"
+    - cron: '5 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  market-report:
-    runs-on: ubuntu-latest
+concurrency:
+  group: trading-edge-news
+  cancel-in-progress: false
 
+jobs:
+  publish:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -21,453 +23,260 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: '3.12'
 
-      - name: Install dependencies
-        run: pip install requests
+      - name: Restore headline history
+        uses: actions/cache@v4
+        with:
+          path: .cache/news_seen.json
+          key: news-seen-${{ github.run_id }}
+          restore-keys: |
+            news-seen-
 
-      - name: Generate and publish market report
+      - name: Publish Forex intelligence update
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          REPORT_SCHEDULE: ${{ github.event.schedule }}
-          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python - <<'PY'
           import os
-          import requests
+          import json
+          import html
+          import hashlib
+          import urllib.request
+          import urllib.parse
           import xml.etree.ElementTree as ET
           from datetime import datetime, timezone, timedelta
-          from zoneinfo import ZoneInfo
-          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from email.utils import parsedate_to_datetime
+          from pathlib import Path
 
-          TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-          CHANNEL = os.environ["TELEGRAM_CHANNEL_ID"]
+          WAT = timezone(timedelta(hours=1))
+          UTC = timezone.utc
+          now = datetime.now(UTC)
 
-          WAT = ZoneInfo("Africa/Lagos")
-          ET_ZONE = ZoneInfo("America/New_York")
+          CURRENCIES = "USD,EUR,GBP,JPY,CHF,CAD,AUD,NZD"
 
-          now_utc = datetime.now(timezone.utc)
-          now_wat = now_utc.astimezone(WAT)
+          def get_json(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "TradingEdgeAcademyBot/1.0"}
+              )
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  return json.loads(response.read().decode("utf-8"))
 
-          schedule = os.environ.get("REPORT_SCHEDULE", "")
-          manual = os.environ.get("MANUAL_RUN", "false").lower() == "true"
+          def get_text(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0"}
+              )
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  return response.read().decode("utf-8", errors="replace")
 
-          morning = schedule == "0 5 * * *"
-          if manual:
-              morning = False
+          def parse_server_time(value):
+              if isinstance(value, (int, float)):
+                  return datetime.fromtimestamp(value, UTC)
+              if isinstance(value, str):
+                  try:
+                      return datetime.fromtimestamp(float(value), UTC)
+                  except ValueError:
+                      parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                      return parsed.astimezone(UTC)
+              return now
 
-          PAIRS = [
-              "EURUSD", "GBPUSD", "USDJPY", "USDCHF",
-              "USDCAD", "AUDUSD", "NZDUSD",
-              "EURGBP", "EURJPY", "EURCHF", "EURCAD",
-              "EURAUD", "EURNZD",
-              "GBPJPY", "GBPCHF", "GBPCAD", "GBPAUD",
-              "GBPNZD",
-              "CHFJPY", "CADJPY", "AUDJPY", "NZDJPY",
-              "CADCHF", "AUDCHF", "NZDCHF",
-              "AUDCAD", "NZDCAD", "AUDNZD"
-          ]
+          # Load previously published headlines.
+          history_file = Path(".cache/news_seen.json")
+          history_file.parent.mkdir(parents=True, exist_ok=True)
+          try:
+              seen = json.loads(history_file.read_text())
+          except Exception:
+              seen = {}
 
-          HEADERS = {
-              "User-Agent": "Mozilla/5.0"
+          # Keep only the last seven days of headline history.
+          seen = {
+              key: stamp for key, stamp in seen.items()
+              if isinstance(stamp, (int, float)) and stamp > now.timestamp() - 604800
           }
 
-          def get_quote(symbol):
-              url = (
-                  "https://query1.finance.yahoo.com/v8/finance/chart/"
-                  + symbol
-              )
-
-              try:
-                  response = requests.get(
-                      url,
-                      params={"range": "5d", "interval": "1d"},
-                      headers=HEADERS,
-                      timeout=15
-                  )
-                  response.raise_for_status()
-
-                  result = response.json()["chart"]["result"][0]
-                  meta = result["meta"]
-
-                  price = meta.get("regularMarketPrice")
-                  previous = meta.get("chartPreviousClose")
-
-                  closes = result.get(
-                      "indicators", {}
-                  ).get("quote", [{}])[0].get("close", [])
-
-                  valid_closes = [
-                      value for value in closes if value is not None
-                  ]
-
-                  if price is None and valid_closes:
-                      price = valid_closes[-1]
-
-                  if previous is None and len(valid_closes) >= 2:
-                      previous = valid_closes[-2]
-
-                  if price is None:
-                      return None
-
-                  change = None
-                  if previous:
-                      change = ((price - previous) / previous) * 100
-
-                  return {
-                      "price": price,
-                      "change": change
-                  }
-
-              except Exception:
-                  return None
-
-          # Get the 28 major currency crosses
-          pair_data = {}
-
-          with ThreadPoolExecutor(max_workers=8) as executor:
-              jobs = {
-                  executor.submit(get_quote, pair + "=X"): pair
-                  for pair in PAIRS
-              }
-
-              for future in as_completed(jobs):
-                  pair = jobs[future]
-                  result = future.result()
-
-                  if result and result["change"] is not None:
-                      pair_data[pair] = result
-
-          # Estimate strength from daily movements across currency crosses
-          currencies = [
-              "USD", "EUR", "GBP", "JPY",
-              "CHF", "CAD", "AUD", "NZD"
-          ]
-
-          scores = {currency: [] for currency in currencies}
-
-          for pair, quote in pair_data.items():
-              base = pair[:3]
-              counter = pair[3:]
-              change = quote["change"]
-
-              if base in scores:
-                  scores[base].append(change)
-
-              if counter in scores:
-                  scores[counter].append(-change)
-
-          strength = {}
-
-          for currency, values in scores.items():
-              if values:
-                  strength[currency] = sum(values) / len(values)
-
-          ranked = sorted(
-              strength.items(),
-              key=lambda item: item[1],
-              reverse=True
+          # Get the economic calendar.
+          calendar_events = []
+          calendar_error = False
+          calendar_url = (
+              "https://showmytrades.com/api/public/calendar/v1?"
+              + urllib.parse.urlencode({
+                  "currency": CURRENCIES,
+                  "impact": "high,holiday",
+                  "days": "7",
+                  "format": "json"
+              })
           )
 
-          # Gold spot quote, with futures fallback
-          gold = get_quote("XAUUSD=X")
-          gold_label = "XAUUSD"
-
-          if gold is None:
-              gold = get_quote("GC=F")
-              gold_label = "Gold futures (GC=F)"
-
-          # Bitcoin quote
-          bitcoin = get_quote("BTC-USD")
-
-          def format_quote(label, quote, decimals=4):
-              if not quote:
-                  return f"{label}: Price unavailable"
-
-              price = quote["price"]
-              change = quote["change"]
-
-              change_text = (
-                  f"{change:+.2f}%"
-                  if change is not None
-                  else "change unavailable"
-              )
-
-              return (
-                  f"{label}: {price:,.{decimals}f} "
-                  f"({change_text})"
-              )
-
-          # Get Forex Factory calendar
-          def get_calendar():
-              url = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
-
-              try:
-                  response = requests.get(
-                      url,
-                      headers=HEADERS,
-                      timeout=20
-                  )
-                  response.raise_for_status()
-
-                  root = ET.fromstring(response.content)
-                  events = []
-
-                  for item in root.findall(".//event"):
-                      def field(name):
-                          element = item.find(name)
-                          return (
-                              element.text.strip()
-                              if element is not None and element.text
-                              else ""
-                          )
-
-                      title = field("title")
-                      country = field("country")
-                      date_text = field("date")
-                      time_text = field("time")
-                      impact = field("impact")
-
+          try:
+              calendar_data = get_json(calendar_url)
+              server_time = parse_server_time(calendar_data.get("server_time"))
+              raw_events = calendar_data.get("events", [])
+              if isinstance(raw_events, list):
+                  for event in raw_events:
                       try:
-                          event_date = None
-
-                          for date_format in (
-                              "%m-%d-%Y",
-                              "%Y-%m-%d"
-                          ):
-                              try:
-                                  event_date = datetime.strptime(
-                                      date_text, date_format
-                                  ).date()
-                                  break
-                              except ValueError:
-                                  pass
-
-                          if event_date is None:
-                              continue
-
-                          if time_text.lower() in (
-                              "all day", "tentative", ""
-                          ):
-                              event_time = datetime.min.time()
-                          else:
-                              event_time = None
-
-                              for time_format in (
-                                  "%I:%M%p",
-                                  "%I:%M %p",
-                                  "%H:%M"
-                              ):
-                                  try:
-                                      event_time = datetime.strptime(
-                                          time_text.upper(),
-                                          time_format
-                                      ).time()
-                                      break
-                                  except ValueError:
-                                      pass
-
-                              if event_time is None:
-                                  continue
-
-                          event_dt = datetime.combine(
-                              event_date, event_time
-                          ).replace(tzinfo=ET_ZONE)
-
-                          event_utc = event_dt.astimezone(timezone.utc)
-
-                          holiday = (
-                              "holiday" in title.lower()
-                              or "bank closed" in title.lower()
+                          event_time = datetime.fromtimestamp(
+                              float(event.get("ts")), UTC
                           )
-
-                          high_impact = impact.lower() == "high"
-
-                          if not high_impact and not holiday:
+                          if event_time <= server_time:
+                              continue
+                          if event_time > server_time + timedelta(days=7):
                               continue
 
-                          if (
-                              event_utc < now_utc - timedelta(minutes=30)
-                              or event_utc > now_utc + timedelta(hours=36)
-                          ):
+                          impact = str(event.get("impact", "")).lower()
+                          if impact not in ("high", "holiday"):
                               continue
 
-                          events.append({
-                              "title": title,
-                              "country": country,
+                          currency = str(event.get("currency", "")).upper()
+                          if currency not in CURRENCIES.split(","):
+                              continue
+
+                          calendar_events.append({
+                              "time": event_time,
+                              "currency": currency,
                               "impact": impact,
-                              "holiday": holiday,
-                              "time": event_utc.astimezone(WAT)
+                              "title": str(event.get("title", "Economic event")),
                           })
-
-                      except Exception:
+                      except (ValueError, TypeError):
                           continue
+          except Exception as error:
+              print("Calendar retrieval failed:", error)
+              calendar_error = True
 
-                  return sorted(
-                      events,
-                      key=lambda event: event["time"]
-                  )
+          # Get recent Forex and financial headlines.
+          headlines = []
+          rss_url = (
+              "https://news.google.com/rss/search?"
+              + urllib.parse.urlencode({
+                  "q": "forex OR central bank OR inflation OR interest rates OR gold OR bitcoin",
+                  "hl": "en-US",
+                  "gl": "US",
+                  "ceid": "US:en"
+              })
+          )
 
-              except Exception:
-                  return None
+          try:
+              root = ET.fromstring(get_text(rss_url))
+              for item in root.findall(".//item"):
+                  title = item.findtext("title", "").strip()
+                  pub_date = item.findtext("pubDate", "").strip()
+                  if not title or not pub_date:
+                      continue
 
-          events = get_calendar()
+                  try:
+                      published = parsedate_to_datetime(pub_date).astimezone(UTC)
+                  except Exception:
+                      continue
 
-          # Build currency strength section
-          if ranked:
-              strength_lines = []
+                  age = (now - published).total_seconds()
+                  if age < 0 or age > 86400:
+                      continue
 
-              for currency, score in ranked:
-                  strength_lines.append(
-                      f"{currency}: {score:+.3f}%"
-                  )
+                  key = hashlib.sha256(title.lower().encode()).hexdigest()
+                  if key in seen:
+                      continue
 
-              strength_text = "\n".join(strength_lines)
+                  headlines.append((published, title, key))
+          except Exception as error:
+              print("News retrieval failed:", error)
 
-              coverage = (
-                  f"Crosses available: {len(pair_data)}/28"
-              )
+          headlines.sort(key=lambda item: item[0], reverse=True)
+          headlines = headlines[:5]
+
+          # Morning report: next seven days.
+          # Hourly report: events in the next 24 hours.
+          local_now = now.astimezone(WAT)
+          morning_report = local_now.hour == 6
+          event_limit = timedelta(days=7 if morning_report else 1)
+
+          upcoming = [
+              event for event in calendar_events
+              if event["time"] <= now + event_limit
+          ]
+          upcoming.sort(key=lambda event: event["time"])
+          upcoming = upcoming[:10]
+
+          # Build the Telegram message.
+          if morning_report:
+              lines = [
+                  "🌅 <b>TRADING EDGE ACADEMY</b>",
+                  "<b>GOOD MORNING MARKET BRIEFING</b>",
+                  local_now.strftime("%A, %d %B %Y | %I:%M %p WAT"),
+                  ""
+              ]
           else:
-              strength_text = "Currency strength data unavailable."
-              coverage = "Crosses available: 0/28"
+              lines = [
+                  "📊 <b>TRADING EDGE ACADEMY</b>",
+                  "<b>HOURLY FOREX INTELLIGENCE</b>",
+                  local_now.strftime("%A, %d %B %Y | %I:%M %p WAT"),
+                  ""
+              ]
 
-          # Build calendar section
-          def calendar_text():
-              if events is None:
-                  return (
-                      "Forex Factory calendar temporarily unavailable."
-                  )
+          lines.append("📰 <b>FRESH MARKET HEADLINES</b>")
+          if headlines:
+              for _, title, _ in headlines:
+                  lines.append("• " + html.escape(title))
+          else:
+              lines.append("• No new verified headlines from the last 24 hours.")
 
-              if not events:
-                  return (
-                      "No matching high-impact events or bank "
-                      "holidays found in the reporting window."
-                  )
-
-              lines = []
-
-              for event in events[:10]:
-                  time_text = event["time"].strftime(
-                      "%a %d %b, %I:%M %p WAT"
-                  )
-
-                  if event["holiday"]:
-                      label = "BANK HOLIDAY"
-                  else:
-                      label = "HIGH IMPACT"
-
+          lines.extend(["", "📅 <b>UPCOMING ECONOMIC EVENTS</b>"])
+          if upcoming:
+              for event in upcoming:
+                  label = "🏦 BANK HOLIDAY" if event["impact"] == "holiday" else "🔴 HIGH IMPACT"
+                  event_time = event["time"].astimezone(WAT)
                   lines.append(
-                      f"- {time_text}: {event['country']} - "
-                      f"{event['title']} [{label}]"
+                      f"• {label} | <b>{event['currency']}</b> | "
+                      f"{event_time.strftime('%a %d %b, %I:%M %p')} WAT"
                   )
-
-              return "\n".join(lines)
-
-          # Compose the Telegram report
-          if morning:
-              report = f"""
-          TRADING EDGE ACADEMY
-          DAILY FOREX MORNING BRIEFING
-
-          {now_wat.strftime("%A, %d %B %Y")}
-          Report time: 6:00 AM Nigeria time
-
-          =================================
-
-          1. MAJOR CURRENCY STRENGTH
-
-          {strength_text}
-
-          {coverage}
-
-          This is an estimated strength score calculated from available daily movements across major currency crosses. It is not an official currency strength index.
-
-          =================================
-
-          2. GOLD AND BITCOIN
-
-          {format_quote(gold_label, gold, 2)}
-
-          {format_quote("Bitcoin (BTC)", bitcoin, 2)}
-
-          =================================
-
-          3. HIGH-IMPACT NEWS AND BANK HOLIDAYS
-
-          {calendar_text()}
-
-          =================================
-
-          IMPORTANT NOTE
-
-          Prices and percentage changes are market data snapshots, not guaranteed executable prices. Currency strength depends on available quotes. Always verify important news and prices before making trading decisions.
-
-          TRADING EDGE ACADEMY
-          Learn. Understand. Trade responsibly.
-          """
-
+                  lines.append("  " + html.escape(event["title"]))
+          elif calendar_error:
+              lines.append("• Calendar temporarily unavailable. No event data shown.")
           else:
-              report = f"""
-          TRADING EDGE ACADEMY
-          HOURLY FOREX UPDATE
+              lines.append("• No matching high-impact events or holidays in this period.")
 
-          {now_wat.strftime("%d %b %Y | %I:%M %p WAT")}
+          lines.extend([
+              "",
+              "🌍 <b>FOREX TRADING SESSIONS</b>",
+              "• Sydney: 10:00 PM – 7:00 AM WAT",
+              "• Tokyo: 12:00 AM – 9:00 AM WAT",
+              "• London: 8:00 AM – 5:00 PM WAT",
+              "• New York: 2:00 PM – 11:00 PM WAT",
+              "<i>Session hours are typical WAT times and can shift with daylight saving changes.</i>",
+              "",
+              "📌 <b>MARKET DATA NOTICE</b>",
+              "Live FX, Gold and Bitcoin prices are not included in this update. "
+              "We will add them when an authorised data feed is connected.",
+              "",
+              "<i>Economic calendar: ShowMyTrades | Headlines: Google News RSS</i>",
+              "<b>Trading Edge Academy</b>"
+          ])
 
-          =================================
+          message = "\n".join(lines)
 
-          CURRENCY STRENGTH
+          # Send the message to the existing private Telegram channel.
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          channel_id = os.environ["TELEGRAM_CHANNEL_ID"]
+          telegram_url = f"https://api.telegram.org/bot{token}/sendMessage"
 
-          {strength_text}
+          payload = urllib.parse.urlencode({
+              "chat_id": channel_id,
+              "text": message,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": "true"
+          }).encode()
 
-          {coverage}
+          request = urllib.request.Request(telegram_url, data=payload)
+          with urllib.request.urlopen(request, timeout=30) as response:
+              result = json.loads(response.read().decode())
+              if not result.get("ok"):
+                  raise RuntimeError("Telegram rejected the message: " + str(result))
 
-          =================================
+          # Save headline history only after successful publication.
+          for _, _, key in headlines:
+              seen[key] = now.timestamp()
 
-          GOLD AND BITCOIN
-
-          {format_quote(gold_label, gold, 2)}
-
-          {format_quote("Bitcoin (BTC)", bitcoin, 2)}
-
-          =================================
-
-          UPCOMING HIGH-IMPACT NEWS / HOLIDAYS
-
-          {calendar_text()}
-
-          =================================
-
-          Market snapshot for education only.
-          Trade responsibly.
-          """
-
-          report = "\n".join(
-              line.strip() for line in report.splitlines()
-          )
-
-          # Send message to the existing private channel
-          telegram_url = (
-              f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-          )
-
-          response = requests.post(
-              telegram_url,
-              json={
-                  "chat_id": CHANNEL,
-                  "text": report[:3900]
-              },
-              timeout=20
-          )
-
-          response.raise_for_status()
-
-          result = response.json()
-
-          if not result.get("ok"):
-              raise Exception(
-                  "Telegram rejected the report: " + str(result)
-              )
-
-          print("Market report successfully published.")
+          history_file.write_text(json.dumps(seen))
+          print("Trading Edge Academy update published successfully.")
           PY
