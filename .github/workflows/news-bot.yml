@@ -29,6 +29,60 @@ jobs:
           key: market-state-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
             market-state-${{ runner.os }}-
+            
+      - name: Test free Twelve Data market feed
+        env:
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+
+          key = os.environ["TWELVE_DATA_API_KEY"]
+
+          symbols = [
+              "EUR/USD",
+              "GBP/USD",
+              "USD/JPY",
+              "USD/CHF",
+              "USD/CAD",
+              "AUD/USD",
+              "NZD/USD",
+              "BTC/USD"
+          ]
+
+          print("TRADING EDGE ACADEMY - TWELVE DATA TEST")
+          print("----------------------------------------")
+
+          for symbol in symbols:
+              try:
+                  params = urllib.parse.urlencode({
+                      "symbol": symbol,
+                      "apikey": key
+                  })
+
+                  url = "https://api.twelvedata.com/price?" + params
+
+                  request = urllib.request.Request(
+                      url,
+                      headers={"User-Agent": "TradingEdgeAcademy/1.0"}
+                  )
+
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      data = json.loads(response.read().decode())
+
+                  if "price" in data:
+                      print(f"SUCCESS: {symbol} = {data['price']}")
+                  else:
+                      print(f"UNAVAILABLE: {symbol} - {data.get('message', data)}")
+
+              except Exception as error:
+                  print(f"ERROR: {symbol} - {error}")
+
+          PY
+
 
       - name: Build and send market briefing
         env:
